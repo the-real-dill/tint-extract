@@ -36,6 +36,9 @@
 #include "src/tint/lang/core/constant/composite.h"
 #include "src/tint/lang/core/constant/scalar.h"
 #include "src/tint/lang/core/constant/splat.h"
+#include "src/tint/lang/core/constant/string.h"
+#include "src/tint/lang/core/intrinsic/table.h"
+#include "src/tint/lang/core/ir/array_count.h"
 #include "src/tint/lang/core/ir/binary.h"
 #include "src/tint/lang/core/ir/block.h"
 #include "src/tint/lang/core/ir/block_param.h"
@@ -55,14 +58,15 @@
 #include "src/tint/lang/core/ir/multi_in_block.h"
 #include "src/tint/lang/core/ir/next_iteration.h"
 #include "src/tint/lang/core/ir/override.h"
+#include "src/tint/lang/core/ir/phony.h"
 #include "src/tint/lang/core/ir/return.h"
 #include "src/tint/lang/core/ir/store.h"
 #include "src/tint/lang/core/ir/store_vector_element.h"
 #include "src/tint/lang/core/ir/switch.h"
 #include "src/tint/lang/core/ir/swizzle.h"
 #include "src/tint/lang/core/ir/terminate_invocation.h"
-#include "src/tint/lang/core/ir/type/array_count.h"
 #include "src/tint/lang/core/ir/unary.h"
+#include "src/tint/lang/core/ir/undef.h"
 #include "src/tint/lang/core/ir/unreachable.h"
 #include "src/tint/lang/core/ir/unused.h"
 #include "src/tint/lang/core/ir/user_call.h"
@@ -108,6 +112,19 @@ class ScopedIndent {
 };
 
 }  // namespace
+
+// Static
+std::string Disassembler::Disassemble(const Module& mod, const Instruction* inst) {
+    if (!inst) {
+        return "undef";
+    }
+    Disassembler d(mod);
+    d.out_.Clear();
+    d.current_output_line_ = 1;
+    d.current_output_start_pos_ = 0;
+    d.EmitInstruction(inst);
+    return std::string(TrimSuffix(d.Plain(), "\n"));
+}
 
 Disassembler::Disassembler(Disassembler&&) = default;
 
@@ -342,6 +359,12 @@ void Disassembler::EmitFunction(const Function* func) {
         EmitValue(arr[2]);
         out_ << ")";
     }
+    if (func->SubgroupSize()) {
+        auto subgroup_size = func->SubgroupSize().value();
+        out_ << " " << StyleAttribute("@subgroup_size") << "(";
+        EmitValue(subgroup_size);
+        out_ << ")";
+    }
 
     out_ << " " << StyleKeyword("func") << "(";
 
@@ -416,7 +439,7 @@ void Disassembler::EmitValueWithType(const Value* val) {
 StyledText Disassembler::ValueToStyledText(const Value* val) {
     StyledText text{};
     if (!val) {
-        text << StyleLiteral("undef");
+        text << StyleError("<nullptr>");
         return text;
     }
 
@@ -442,11 +465,17 @@ StyledText Disassembler::ValueToStyledText(const Value* val) {
                         [&](const core::constant::Scalar<u8>* scalar) {
                             text << StyleLiteral(u32(scalar->ValueAs<u8>().value), "u8");
                         },
+                        [&](const core::constant::Scalar<u16>* scalar) {
+                            text << StyleLiteral(u32(scalar->ValueAs<u16>().value), "u16");
+                        },
                         [&](const core::constant::Scalar<f32>* scalar) {
                             text << StyleLiteral(scalar->ValueAs<f32>().value, "f");
                         },
                         [&](const core::constant::Scalar<f16>* scalar) {
                             text << StyleLiteral(scalar->ValueAs<f16>().value, "h");
+                        },
+                        [&](const core::constant::Scalar<bf16>* scalar) {
+                            text << StyleLiteral(scalar->ValueAs<bf16>().value, "bf");
                         },
                         [&](const core::constant::Scalar<bool>* scalar) {
                             text << StyleLiteral((scalar->ValueAs<bool>() ? "true" : "false"));
@@ -468,10 +497,14 @@ StyledText Disassembler::ValueToStyledText(const Value* val) {
                             }
                             text << ")";
                         },
+                        [&](const core::constant::String* str) {
+                            text << "\"" << str->Value() << "\"";
+                        },
                         TINT_ICE_ON_NO_MATCH);
                 };
             emit(constant->Value());
         },
+        [&](const tint::core::ir::Undef*) { text << StyleLiteral("undef"); },
         [&](const tint::core::ir::Unused*) { text << StyleLiteral("unused"); },
         [&](Default) { text << NameOf(val); });
     return text;
@@ -522,19 +555,7 @@ void Disassembler::EmitInstruction(const Instruction* inst) {
             EmitValueWithType(c);
             out_ << " = ";
             EmitInstructionName(c);
-
-            auto ep = c->ExplicitTemplateParams();
-            if (!ep.IsEmpty()) {
-                out_ << "<";
-                for (size_t i = 0; i < ep.Length(); ++i) {
-                    if (i > 0) {
-                        out_ << ", ";
-                    }
-                    out_ << ep[i]->FriendlyName();
-                }
-                out_ << ">";
-            }
-
+            EmitTemplateList(c->ExplicitTemplateParams());
             EmitOperandList(c, BuiltinCall::kArgsOperandOffset);
         },
         [&](const MemberBuiltinCall* c) {
@@ -543,6 +564,7 @@ void Disassembler::EmitInstruction(const Instruction* inst) {
             EmitOperand(c, MemberBuiltinCall::kObjectOperandOffset);
             out_ << ".";
             EmitInstructionName(c);
+            EmitTemplateList(c->ExplicitTemplateParams());
             EmitOperandList(c, UserCall::kArgsOperandOffset);
         },
         [&](const Override* o) {
@@ -599,7 +621,7 @@ void Disassembler::EmitInstruction(const Instruction* inst) {
             out_ << " = ";
             EmitInstructionName(s);
             out_ << " ";
-            EmitValue(s->Object());
+            EmitOperand(s, Swizzle::kObjectOperandOffset);
 
             out_ << ",";
             if (!s->Indices().IsEmpty()) {
@@ -623,12 +645,20 @@ void Disassembler::EmitInstruction(const Instruction* inst) {
             }
         },
         [&](const Terminator* b) { EmitTerminator(b); },
+        [&](const Phony* p) {
+            EmitInstructionName(p);
+            EmitOperandList(p);
+        },
         [&](Default) {
             EmitValueWithType(inst);
             out_ << " = ";
             EmitInstructionName(inst);
             EmitOperandList(inst);
         });
+
+    if (inst->Alignment().has_value()) {
+        out_ << " @align(" << inst->Alignment().value() << ")";
+    }
 
     {  // Add a comment if the result IDs don't match their names
         Vector<std::string, 4> names;
@@ -675,6 +705,20 @@ void Disassembler::EmitOperandList(const Instruction* inst, size_t start_index, 
         }
         EmitOperand(inst, i);
     }
+}
+
+void Disassembler::EmitTemplateList(VectorRef<TemplateParameter> args) {
+    if (args.IsEmpty()) {
+        return;
+    }
+    out_ << "<";
+    for (size_t i = 0; i < args.Length(); ++i) {
+        if (i > 0) {
+            out_ << ", ";
+        }
+        out_ << args[i];
+    }
+    out_ << ">";
 }
 
 void Disassembler::EmitIf(const If* if_) {
@@ -745,14 +789,26 @@ void Disassembler::EmitLoop(const Loop* l) {
     }
     out_ << StyleInstruction("loop") << " [";
 
-    if (l->Initializer() != nullptr && !l->Initializer()->IsEmpty()) {
+    auto is_printable = [](const Block* b) {
+        if (b == nullptr) {
+            return false;
+        }
+        if (!b->IsEmpty()) {
+            return true;
+        }
+
+        auto* mb = b->As<MultiInBlock>();
+        return (mb && !mb->Params().IsEmpty());
+    };
+
+    if (is_printable(l->Initializer())) {
         out_ << StyleKeyword("i") << ": " << NameOf(l->Initializer());
         out_ << ", ";
     }
 
     out_ << StyleKeyword("b") << ": " << NameOf(l->Body());
 
-    if (l->Continuing() != nullptr && !l->Continuing()->IsEmpty()) {
+    if (is_printable(l->Continuing())) {
         out_ << ", ";
         out_ << StyleKeyword("c") << ": " << NameOf(l->Continuing());
     }
@@ -763,7 +819,7 @@ void Disassembler::EmitLoop(const Loop* l) {
     out_ << " {  " << StyleComment("# ", NameOf(l));
     EmitLine();
 
-    if (l->Initializer() != nullptr && !l->Initializer()->IsEmpty()) {
+    if (is_printable(l->Initializer())) {
         ScopedIndent si(indent_size_);
         EmitBlock(l->Initializer(), "initializer");
     }
@@ -773,7 +829,7 @@ void Disassembler::EmitLoop(const Loop* l) {
         EmitBlock(l->Body(), "body");
     }
 
-    if (l->Continuing() != nullptr && !l->Continuing()->IsEmpty()) {
+    if (is_printable(l->Continuing())) {
         ScopedIndent si(indent_size_);
         EmitBlock(l->Continuing(), "continuing");
     }
@@ -878,17 +934,17 @@ void Disassembler::EmitTerminator(const Terminator* term) {
         [&](const ir::BreakIf* bi) {
             out_ << StyleInstruction("break_if");
             out_ << " ";
-            EmitValue(bi->Condition());
+            EmitOperand(bi, ir::BreakIf::kConditionOperandOffset);
             auto next_iter_values = bi->NextIterValues();
             auto exit_values = bi->ExitValues();
-            if (!next_iter_values.IsEmpty()) {
+            if (!next_iter_values.empty()) {
                 out_ << " " << StyleLabel("next_iteration") << ": [";
-                EmitOperandList(bi, ir::BreakIf::kArgsOperandOffset, next_iter_values.Length());
+                EmitOperandList(bi, ir::BreakIf::kArgsOperandOffset, next_iter_values.size());
                 out_ << " ]";
             }
-            if (!exit_values.IsEmpty()) {
+            if (!exit_values.empty()) {
                 out_ << " " << StyleLabel("exit_loop") << ": [";
-                EmitOperandList(bi, ir::BreakIf::kArgsOperandOffset + next_iter_values.Length());
+                EmitOperandList(bi, ir::BreakIf::kArgsOperandOffset + next_iter_values.size());
                 out_ << " ]";
             }
             return std::nullopt;
@@ -956,8 +1012,8 @@ void Disassembler::EmitStructDecl(const core::type::Struct* str) {
             case core::type::kBlock:
                 out_ << ", " << StyleAttribute("@block");
                 break;
-            case core::type::kSpirvExplicitLayout:
-                out_ << ", " << StyleAttribute("@spirv.explicit_layout");
+            case core::type::kExplicitLayout:
+                out_ << ", " << StyleAttribute("@core.explicit_layout");
                 break;
         }
     }
@@ -966,6 +1022,9 @@ void Disassembler::EmitStructDecl(const core::type::Struct* str) {
     for (auto* member : str->Members()) {
         out_ << "  " << StyleVariable(member->Name().Name()) << ":" << NameOf(member->Type());
         out_ << " " << StyleAttribute("@offset") << "(" << StyleLiteral(member->Offset()) << ")";
+        if (member->Size() != member->Type()->Size()) {
+            out_ << " " << StyleAttribute("@size") << "(" << StyleLiteral(member->Size()) << ")";
+        }
         if (member->Attributes().invariant) {
             out_ << ", " << StyleAttribute("@invariant");
         }
@@ -993,6 +1052,17 @@ void Disassembler::EmitStructDecl(const core::type::Struct* str) {
             out_ << ", " << StyleAttribute("@builtin") << "("
                  << StyleLiteral(member->Attributes().builtin.value()) << ")";
         }
+        if (member->Attributes().binding_point.has_value()) {
+            out_ << ", ";
+            EmitBindingPoint(member->Attributes().binding_point.value());
+        }
+        if (member->RowMajor()) {
+            out_ << ", " << StyleAttribute("@row_major");
+        }
+        if (member->HasMatrixStride()) {
+            out_ << ", " << StyleAttribute("@matrix_stride") << "("
+                 << StyleLiteral(member->MatrixStride()) << ")";
+        }
         EmitLine();
     }
     out_ << "}";
@@ -1009,6 +1079,9 @@ StyledText Disassembler::NameOf(const core::type::Type* ty) {
                         const core::ir::type::ValueArrayCount* cnt) -> void {
         out << "array<" << ary->ElemType()->FriendlyName() << ", " << NameOf(cnt->value) << ">";
     };
+    auto buf_emit = [&](StyledText& out, const core::ir::type::ValueArrayCount* cnt) -> void {
+        out << "buffer<" << NameOf(cnt->value) << ">";
+    };
 
     if (auto* ptr = ty->As<core::type::Pointer>()) {
         if (auto* ary = ty->UnwrapPtr()->As<core::type::Array>()) {
@@ -1023,10 +1096,28 @@ StyledText Disassembler::NameOf(const core::type::Type* ty) {
                 return out;
             }
         }
+        if (auto* buf = ty->UnwrapPtr()->As<core::type::Buffer>()) {
+            if (auto* cnt = buf->Count()->As<core::ir::type::ValueArrayCount>()) {
+                auto out = StyledText{} << "ptr<";
+                if (ptr->AddressSpace() != core::AddressSpace::kUndefined) {
+                    out << ptr->AddressSpace() << ", ";
+                }
+                buf_emit(out, cnt);
+                out << ", " << ptr->Access() << ">";
+
+                return out;
+            }
+        }
     } else if (auto* ary = ty->UnwrapPtr()->As<core::type::Array>()) {
         if (auto* cnt = ary->Count()->As<core::ir::type::ValueArrayCount>()) {
             auto out = StyledText{};
             ary_emit(out, ary, cnt);
+            return out;
+        }
+    } else if (auto* buf = ty->UnwrapPtr()->As<core::type::Buffer>()) {
+        if (auto* cnt = buf->Count()->As<core::ir::type::ValueArrayCount>()) {
+            auto out = StyledText{};
+            buf_emit(out, cnt);
             return out;
         }
     }
@@ -1045,7 +1136,10 @@ StyledText Disassembler::NameOf(const Block* node) {
 
 StyledText Disassembler::NameOf(const Value* value) {
     if (!value) {
-        return StyledText{} << StyleError("undef");
+        return StyledText{} << StyleError("<nullptr>");
+    }
+    if (value->Is<Undef>()) {
+        return StyledText{} << StyleLiteral("undef");
     }
 
     auto id = value_ids_.GetOrAdd(value, [&] {

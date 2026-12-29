@@ -81,7 +81,11 @@ class Value : public Castable<Value> {
     ~Value() override;
 
     /// @returns the type of the value
-    virtual const core::type::Type* Type() const { return nullptr; }
+    const core::type::Type* Type() const { return type_; }
+
+    /// Sets the type of the value to @p type
+    /// @param type the new type of the value
+    void SetType(const core::type::Type* type) { type_ = type; }
 
     /// Destroys the Value. Once called, the Value must not be used again.
     /// The Value must not be in use by any instruction.
@@ -93,6 +97,11 @@ class Value : public Castable<Value> {
 
     /// @returns true if the Value has not been destroyed with Destroy()
     bool Alive() const { return !flags_.Contains(Flag::kDead); }
+
+    /// @returns true if the value is uniform
+    bool IsNonUniform() const { return flags_.Contains(Flag::kNonUniform); }
+    /// Sets the value to be non-unifrom
+    void SetNonUniform() { flags_.Add(Flag::kNonUniform); }
 
     /// Adds a usage of this value.
     /// @param u the usage
@@ -142,17 +151,35 @@ class Value : public Castable<Value> {
     /// @param replacement the replacement value
     void ReplaceAllUsesWith(Value* replacement);
 
+    /// Cast helper to access as instruction.
+    Instruction* AsInstruction();
+    const Instruction* AsInstruction() const;
+
+    /// Cast helper to access as a specific type of instruction.
+    template <typename T>
+    T* AsInstruction() {
+        return tint::As<T>(AsInstruction());
+    }
+    template <typename T>
+    const T* AsInstruction() const {
+        return tint::As<T>(AsInstruction());
+    }
+
   protected:
     /// Constructor
-    Value();
+    /// @param type the type of the value
+    explicit Value(const core::type::Type* type);
 
   private:
     /// Flags applied to an Value
     enum class Flag {
         /// The value has been destroyed
         kDead,
+        /// The value is non-uniform
+        kNonUniform,
     };
 
+    const core::type::Type* type_ = nullptr;
     Hashset<Usage, 4> uses_;
 
     /// Bitset of value flags

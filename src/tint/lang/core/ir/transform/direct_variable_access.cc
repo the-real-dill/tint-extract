@@ -35,8 +35,9 @@
 #include "src/tint/lang/core/ir/module.h"
 #include "src/tint/lang/core/ir/traverse.h"
 #include "src/tint/lang/core/ir/user_call.h"
-#include "src/tint/lang/core/ir/validator.h"
+#include "src/tint/lang/core/ir/validator/validate.h"
 #include "src/tint/lang/core/ir/var.h"
+#include "src/tint/lang/core/type/external_texture.h"
 #include "src/tint/utils/containers/reverse.h"
 
 using namespace tint::core::fluent_types;     // NOLINT
@@ -63,13 +64,17 @@ struct RootModuleScopeVar {
 /// These roots are passed by pointer parameter.
 struct RootPtrParameter {
     /// The parameter pointer type
-    const type::Pointer* type = nullptr;
+    const core::type::Pointer* type = nullptr;
+    /// The index of the first parameter that provides this root pointer.
+    size_t param_index = 0;
 
     /// @return a hash value for this object
-    tint::HashCode HashCode() const { return Hash(type); }
+    tint::HashCode HashCode() const { return Hash(type, param_index); }
 
     /// Inequality operator
-    bool operator!=(const RootPtrParameter& other) const { return type != other.type; }
+    bool operator!=(const RootPtrParameter& other) const {
+        return type != other.type || param_index != other.param_index;
+    }
 };
 
 /// An access root. Either a RootModuleScopeVar or RootPtrParameter.
@@ -78,7 +83,7 @@ using AccessRoot = std::variant<RootModuleScopeVar, RootPtrParameter>;
 /// MemberAccess is an access operator to a struct member.
 struct MemberAccess {
     /// The member being accessed
-    const type::StructMember* member;
+    const core::type::StructMember* member;
 
     /// @return a hash member for this object
     tint::HashCode HashCode() const { return Hash(member); }
@@ -97,8 +102,30 @@ struct IndexAccess {
     bool operator!=(const IndexAccess&) const { return false; }
 };
 
-/// An access operation. Either a MemberAccess or IndexAccess.
-using AccessOp = std::variant<MemberAccess, IndexAccess>;
+/// BufferViewAccess is an access operator for a bufferView or bufferArrayView builtin call.
+/// The arguments are passed by parameter.
+struct BufferViewAccess {
+    /// The type of call
+    BuiltinFn fn;
+    /// The result type
+    const core::type::Type* type;
+    /// Whether the length is encoded in the call
+    bool has_length = false;
+
+    /// @return a hash value for this object
+    tint::HashCode HashCode() const { return Hash(static_cast<uint32_t>(fn), type, has_length); }
+
+    /// Inequality operator
+    bool operator!=(const BufferViewAccess& other) const {
+        return fn != other.fn || type != other.type || has_length != other.has_length;
+    }
+};
+
+/// An access operation. One of:
+/// * MemberAccess
+/// * IndexAccess
+/// * BufferViewAccess
+using AccessOp = std::variant<MemberAccess, IndexAccess, BufferViewAccess>;
 
 /// A AccessShape describes the static "path" from a root variable to an element within the
 /// variable.
@@ -122,6 +149,13 @@ using AccessOp = std::variant<MemberAccess, IndexAccess>;
 ///     y : array<A, 4>
 /// };
 /// var<workgroup> C : B;
+/// var<workgroup> D : buffer<128>;
+///
+/// fn foo() {
+///   let d1 = bufferView<array<u32>>(&D, o1);
+///   d1[0] = 1u;
+///   let d2 = bufferArrayView<array<vec4u>>(&D, o2, s);
+///   d2[1].y = 2u;
 /// ```
 ///
 /// The following AccessShape would describe the following:
@@ -145,6 +179,20 @@ using AccessOp = std::variant<MemberAccess, IndexAccess>;
 /// +------------------------------------+---------------+---------------------------------+
 /// | [ Var 'C', MemberAccess 'y',       | u32           |  C.y[indices[0]].y              |
 /// |   IndexAccess, MemberAccess 'y' ]  |               |                                 |
+/// +------------------------------------+---------------+---------------------------------+
+/// | [ Var 'D',                         | u32           |  bufferView<array<u32>>(        |
+/// |   BufferViewAccess                 |               |    &D,                          |
+/// |     'kBufferView'                  |               |    view_offset,                 |
+/// |     'ptr<workgroup, array<u32>'    |               |    view_length).                |
+/// |     'true',                        |               |  [indices[0]]                   |
+/// |   IndexAccess ]                    |               |                                 |
+/// +------------------------------------+---------------+---------------------------------+
+/// | [ Var 'D',                         | u32           |  bufferArrayView<array<vec4u>>( |
+/// |   BufferViewAccess                 |               |    &D,                          |
+/// |     'kBufferArrayView'             |               |    view_offset,                 |
+/// |     'ptr<workgroup, array<u32>'    |               |    view_size,                   |
+/// |     'true',                        |               |    view_length).                |
+/// |   IndexAccess ]                    |               |  [indices[0]].[indices[1]]      |
 /// +------------------------------------+---------------+---------------------------------+
 ///
 /// Where: `indices` is the AccessChain::indices.
@@ -182,21 +230,19 @@ struct AccessChain {
     Value* root_ptr = nullptr;
     /// The array of dynamic indices
     Vector<Value*, 8> indices;
+    /// Buffer view arguments. Only a single buffer view will be encountered along any chain (always
+    /// first).
+    /// The offset of bufferView or bufferArrayView
+    Value* view_offset = nullptr;
+    /// The size of bufferArrayView
+    Value* view_size = nullptr;
+    /// The length of bufferView or bufferArrayView
+    Value* view_length = nullptr;
 };
 
 /// A variant signature describes the access shape of all the function's pointer parameters.
 /// This is a map of pointer parameter index to access shape.
 using VariantSignature = Hashmap<size_t, AccessShape, 4>;
-
-/// FnInfo describes a function that has pointer parameters which need replacing.
-/// This function will be replaced by zero, one or many variants. Each variant will have a unique
-/// access shape for the function's the pointer arguments.
-struct FnInfo {
-    /// A map of variant signature to the variant's unique IR function.
-    Hashmap<VariantSignature, Function*, 4> variants_by_sig;
-    /// The order to emit the variants in the final module.
-    Vector<Function*, 4> ordered_variants;
-};
 
 /// FnVariant describes a unique variant of a function that has pointer parameters that need
 /// replacing.
@@ -205,8 +251,16 @@ struct FnVariant {
     VariantSignature signature;
     /// The IR function for this variant.
     Function* fn = nullptr;
-    /// The function information of the original function that this variant is based off.
-    FnInfo* info = nullptr;
+};
+
+/// FnInfo describes a function that has pointer parameters which need replacing.
+/// This function will be replaced by zero, one or many variants. Each variant will have a unique
+/// access shape for the function's pointer arguments.
+struct FnInfo {
+    /// A map of variant signature to the variant's unique IR function.
+    Hashmap<VariantSignature, Function*, 4> variants_by_sig;
+    /// The order to emit the variants in the final module.
+    Vector<FnVariant, 4> ordered_variants;
 };
 
 /// PIMPL state for the transform.
@@ -215,7 +269,7 @@ struct State {
     Module& ir;
 
     /// The transform options
-    const DirectVariableAccessOptions& options;
+    const DirectVariableAccessConfig& options;
 
     /// The IR builder.
     Builder b{ir};
@@ -226,12 +280,8 @@ struct State {
     /// The symbol table.
     SymbolTable& sym{ir.symbols};
 
-    /// The functions that have pointer parameters that need transforming.
-    /// These functions will be replaced with zero, one or many forked variants.
-    Hashmap<ir::Function*, FnInfo*, 8> need_forking{};
-
-    /// Queue of variants that need building
-    Vector<FnVariant, 8> variants_to_build{};
+    /// Map of original function to its forked variants info.
+    Hashmap<ir::Function*, FnInfo*, 8> fn_infos{};
 
     /// Allocator for FnInfo
     BlockAllocator<FnInfo> fn_info_allocator{};
@@ -239,66 +289,87 @@ struct State {
     /// Process the module.
     void Process() {
         // Make a copy of all the functions in the IR module.
-        // Use transform to convert from ConstPropagatingPtr<Function> to Function*
-        auto input_fns = Transform<8>(ir.functions.Slice(), [](auto& fn) { return fn.Get(); });
+        auto input_fns = ir.functions;
 
-        // Populate #need_forking
-        GatherFnsThatNeedForking();
-
-        // Transform the functions that make calls to #need_forking, which aren't in #need_forking
-        // themselves.
-        BuildRootFns();
-
-        // Build variants of the functions in #need_forking.
-        BuildFnVariants();
+        // Visit functions in reverse topological order (callers before callees).
+        auto ordered_fns = ir.DependencyOrderedFunctions();
+        for (auto* fn : Reverse(ordered_fns)) {
+            if (auto info = fn_infos.Get(fn)) {
+                for (auto& variant : (*info)->ordered_variants) {
+                    BuildFnVariantParams(variant);
+                    TransformCalls(variant.fn);
+                }
+            }
+            if (fn->IsEntryPoint() || HasCallers(fn)) {
+                TransformCalls(fn);
+            } else {
+                fn->Destroy();
+            }
+        }
 
         // Rebuild ir.functions.
         EmitFunctions(input_fns);
     }
 
-    /// Populates #need_forking with all the functions that have pointer parameters which need
-    /// transforming. These functions will be replaced with variants based on the access shapes.
-    void GatherFnsThatNeedForking() {
-        for (auto& fn : ir.functions) {
-            if (!fn->Alive()) {
-                continue;
-            }
-            for (auto* param : fn->Params()) {
-                if (!NeedsTransforming(param)) {
-                    continue;
-                }
-                need_forking.Add(fn, fn_info_allocator.Create());
-                break;
-            }
-        }
+    /// @return true if @p fn is called by any alive UserCall instruction.
+    bool HasCallers(Function* fn) const {
+        return fn->UsagesUnsorted().Any(
+            [](const Usage& u) { return u.instruction->Alive() && u.instruction->Is<UserCall>(); });
     }
 
-    /// Adjusts the calls of all the functions that make calls to #need_forking, which aren't in
-    /// #need_forking themselves. This populates #variants_to_build with the called functions.
-    void BuildRootFns() {
-        for (auto& fn : ir.functions) {
-            if (!need_forking.Contains(fn)) {
-                TransformCalls(fn);
+    /// @return the root pointer value for @p value by walking through Access and Let instructions.
+    Value* RootPtrFor(Value* value) const {
+        while (value) {
+            if (auto* res = value->As<InstructionResult>()) {
+                if (auto* access = res->Instruction()->As<Access>()) {
+                    value = access->Object();
+                    continue;
+                }
+                if (auto* let = res->Instruction()->As<Let>()) {
+                    value = let->Value();
+                    continue;
+                }
             }
+            return value;
         }
+        return nullptr;
     }
 
     /// Applies the necessary transformations to all the pointer arguments of calls made to
-    /// functions in #need_forking. Also populates #variants_to_build with the variants of the
-    /// callee functions.
+    /// functions that need transforming.
     /// @param fn the function to transform
     void TransformCalls(Function* fn) {
         // For all the function calls in the function...
         Traverse(fn->Block(), [&](UserCall* call) {
             auto* target = call->Target();
-            auto target_info = need_forking.Get(target);
-            if (!target_info) {
-                // Not a call to a function in #need_forking. Leave alone.
+
+            // Count occurrences of each root pointer among 'function' address space arguments,
+            // and check whether any parameter of the callee needs transforming for this call.
+            Hashmap<Value*, size_t, 4> fn_root_counts;
+            bool needs_fork = false;
+            for (size_t i = 0, n = call->Args().size(); i < n; i++) {
+                auto* param = target->Params()[i];
+                if (NeedsTransforming(param)) {
+                    needs_fork = true;
+                }
+                if (IsPtrFunction(param)) {
+                    auto* root = RootPtrFor(call->Args()[i]);
+                    if (++fn_root_counts.GetOrAddZero(root) > 1) {
+                        needs_fork = true;
+                    }
+                }
+            }
+
+            if (!needs_fork) {
+                // None of the parameters of target need transforming for this call.
                 return;
             }
 
-            // Found a call to a function in #need_forking.
-            // This call needs transforming to call the generated variant.
+            auto* target_info =
+                fn_infos.GetOrAdd(target, [&] { return fn_info_allocator.Create(); });
+
+            // Map of root pointer to the first parameter index that used it.
+            Hashmap<Value*, size_t, 4> root_ptr_to_param_index;
 
             // New arguments to the call. This includes transformed and untransformed arguments.
             Vector<Value*, 8> new_args;
@@ -310,53 +381,75 @@ struct State {
             VariantSignature signature;
 
             // For each argument / parameter...
-            for (size_t i = 0, n = call->Args().Length(); i < n; i++) {
+            for (size_t i = 0, n = call->Args().size(); i < n; i++) {
                 auto* arg = call->Args()[i];
                 auto* param = target->Params()[i];
 
-                if (HandleNeedsTransforming(param)) {
-                    b.InsertBefore(call, [&] {
-                        // Get the handle chain for the pointer argument.
-                        auto chain = HandleChainFor(arg);
-                        // Record the parameter shape for the variant's signature.
-                        signature.Add(i, chain.shape);
-                    });
-                    // Record that this handle argument has been replaced.
-                    replaced_args.Push(arg);
-                } else if (ParamNeedsTransforming(param)) {
-                    // This argument needs replacing with:
-                    // * Nothing: root is a module-scope var and the access chain has no indicies.
-                    // * A single pointer argument to the root variable: The root is a pointer
-                    //   parameter or a function-scoped variable, and the access chain has no
-                    //   indicies.
-                    // * A single indices array argument: The root is a module-scope var and the
-                    //   access chain has indices.
-                    // * Both a pointer argument and indices array argument: The root is a pointer
-                    //   parameter or a function-scoped variable and the access chain has indices.
-                    b.InsertBefore(call, [&] {
-                        // Get the access chain for the pointer argument.
-                        auto chain = AccessChainFor(arg);
-                        // If the root is not a module-scope variable, then pass this root pointer
-                        // as an argument.
-                        if (std::holds_alternative<RootPtrParameter>(chain.shape.root)) {
+                bool is_aliased_fn_ptr = fn_root_counts.GetOr(RootPtrFor(arg), 0) > 1;
+
+                // Argument does not need transformation, push the existing argument to new_args.
+                if (!NeedsTransforming(param) && !is_aliased_fn_ptr) {
+                    new_args.Push(arg);
+                    continue;
+                }
+
+                // This argument needs replacing with:
+                // * Nothing: root is a module-scope var (or an already-passed aliased root pointer)
+                //   and the access chain has no indices.
+                // * A single pointer argument to the root variable: The root is a pointer
+                //   parameter or a function-scoped variable (and is the first parameter using this
+                //   root), and the access chain has no indices.
+                // * A single indices array argument: The root is a module-scope var (or an
+                //   already-passed aliased root pointer) and the access chain has indices.
+                // * Both a pointer argument and indices array argument: The root is a pointer
+                //   parameter or a function-scoped variable (and is the first parameter using this
+                //   root) and the access chain has indices.
+                b.InsertBefore(call, [&] {
+                    // Get the access chain for the pointer argument.
+                    auto chain = AccessChainFor(arg);
+                    // If the root is not a module-scope variable, then pass this root pointer
+                    // as an argument only on its first occurrence in the call.
+                    if (auto* root_ptr_param = std::get_if<RootPtrParameter>(&chain.shape.root)) {
+                        bool is_new_root = false;
+                        size_t root_param_idx =
+                            root_ptr_to_param_index.GetOrAdd(chain.root_ptr, [&] {
+                                is_new_root = true;
+                                return i;
+                            });
+                        root_ptr_param->param_index = root_param_idx;
+                        if (is_new_root) {
                             new_args.Push(chain.root_ptr);
                         }
-                        // If the chain access contains indices, then pass these as an array of u32.
-                        if (size_t array_len = chain.indices.Length(); array_len > 0) {
-                            auto* array = ty.array(ty.u32(), static_cast<uint32_t>(array_len));
-                            auto* indices = b.Construct(array, std::move(chain.indices));
-                            new_args.Push(indices->Result());
+                    }
+                    // The bufferView/bufferArrayView must be the first op.
+                    if (!chain.shape.ops.IsEmpty() &&
+                        std::holds_alternative<BufferViewAccess>(chain.shape.ops[0])) {
+                        uint32_t count =
+                            1 + (chain.view_size ? 1 : 0) + (chain.view_length ? 1 : 0);
+                        auto* array = ty.array(ty.u32(), count);
+                        Vector<Value*, 3> args;
+                        args.Push(chain.view_offset);
+                        if (chain.view_size) {
+                            args.Push(chain.view_size);
                         }
-                        // Record the parameter shape for the variant's signature.
-                        signature.Add(i, chain.shape);
-                    });
-                    // Record that this pointer argument has been replaced.
-                    replaced_args.Push(arg);
-                } else {
-                    // Argument does not need transformation.
-                    // Push the existing argument to new_args.
-                    new_args.Push(arg);
-                }
+                        if (chain.view_length) {
+                            args.Push(chain.view_length);
+                        }
+                        auto* values = b.Construct(array, std::move(args));
+                        new_args.Push(values);
+                    }
+                    // If the chain access contains indices, then pass these as an array of u32.
+                    if (size_t array_len = chain.indices.Length(); array_len > 0) {
+                        auto* array = ty.array(ty.u32(), static_cast<uint32_t>(array_len));
+                        auto* indices = b.Construct(array, std::move(chain.indices));
+                        new_args.Push(indices);
+                    }
+                    // Record the parameter shape for the variant's signature.
+                    signature.Add(i, chain.shape);
+                });
+
+                // Record that this pointer argument has been replaced.
+                replaced_args.Push(arg);
             }
 
             // Replace the call's arguments with new_args.
@@ -368,71 +461,16 @@ struct State {
             }
 
             // Look to see if this callee signature already has a variant created.
-            auto* new_target = (*target_info)->variants_by_sig.GetOrAdd(signature, [&] {
-                // New signature.
-
-                // Clone the original function to seed the new variant.
+            auto* new_target = target_info->variants_by_sig.GetOrAdd(signature, [&] {
+                // New signature. Clone the original function to seed the new variant.
                 auto* variant_fn = CloneContext{ir}.Clone(target);
-                (*target_info)->ordered_variants.Push(variant_fn);
-
-                // Copy the original name for the variant
-                if (auto fn_name = ir.NameOf(fn)) {
-                    ir.SetName(fn, fn_name);
-                }
-
-                // Create an entry for the variant, and add it to the queue of variants that need to
-                // be built. We don't do this here to avoid unbounded stack usage.
-                variants_to_build.Push(FnVariant{/* signature */ signature,
-                                                 /* fn */ variant_fn,
-                                                 /* info */ *target_info});
+                target_info->ordered_variants.Push(FnVariant{signature, variant_fn});
                 return variant_fn;
             });
 
             // Re-point the target of the call to the variant.
             call->SetTarget(new_target);
         });
-    }
-
-    /// Builds all the variants in #variants_to_build by:
-    /// * Replacing the pointer parameters with zero, one or two parameters (root pointer, indices).
-    /// * Transforming any calls made by that variant to other functions found in #need_forking.
-    /// Note: The transformation of calls can add more variants to #variants_to_build.
-    /// BuildFnVariants() will continue to build variants until #variants_to_build is empty.
-    void BuildFnVariants() {
-        while (!variants_to_build.IsEmpty()) {
-            auto variant = variants_to_build.Pop();
-            BuildFnVariantParams(variant);
-            TransformCalls(variant.fn);
-        }
-    }
-
-    /// Walks the instructions that built `value` to obtain the root variable.
-    /// @param value the value to get the root for
-    /// @return an AccessChain
-    AccessChain HandleChainFor(Value* value) {
-        AccessChain chain;
-        TINT_ASSERT(value->Alive());
-
-        tint::Switch(
-            value,  //
-            [&](InstructionResult* res) {
-                auto* inst = res->Instruction()->As<Load>();
-                TINT_ASSERT(inst);
-
-                auto* var_res = inst->From()->As<InstructionResult>();
-                TINT_ASSERT(var_res);
-
-                auto* var = var_res->Instruction()->As<Var>();
-                TINT_ASSERT(var);
-                TINT_ASSERT(var->Block() == ir.root_block);
-
-                // Root handle is a module-scope 'var'
-                chain.shape.root = RootModuleScopeVar{var};
-                chain.root_ptr = var->Result();
-            },
-            TINT_ICE_ON_NO_MATCH);
-
-        return chain;
     }
 
     /// Walks the instructions that built #value to obtain the root variable and the pointer
@@ -442,7 +480,7 @@ struct State {
     AccessChain AccessChainFor(Value* value) {
         AccessChain chain;
         while (value) {
-            TINT_ASSERT(value->Alive());
+            TINT_IR_ASSERT(ir, value->Alive());
             value = tint::Switch(
                 value,  //
                 [&](InstructionResult* res) {
@@ -460,10 +498,10 @@ struct State {
 
                             // For each access operation...
                             for (auto idx : access->Indices()) {
-                                if (auto* str = obj_ty->As<type::Struct>()) {
+                                if (auto* str = obj_ty->As<core::type::Struct>()) {
                                     // Struct type accesses must be constant, representing the index
                                     // of the member being accessed.
-                                    TINT_ASSERT(idx->Is<Constant>());
+                                    TINT_IR_ASSERT(ir, idx->Is<Constant>());
                                     auto i = idx->As<Constant>()->Value()->ValueAs<uint32_t>();
                                     auto* member = str->Members()[i];
                                     ops.Push(MemberAccess{member});
@@ -473,8 +511,8 @@ struct State {
 
                                 // Array or matrix access.
                                 // Convert index to u32 if it isn't already.
-                                if (!idx->Type()->Is<type::U32>()) {
-                                    idx = b.Convert(ty.u32(), idx)->Result();
+                                if (!idx->Type()->Is<core::type::U32>()) {
+                                    idx = b.Convert(ty.u32(), idx);
                                 }
 
                                 ops.Push(IndexAccess{});
@@ -493,9 +531,41 @@ struct State {
                                 chain.indices.Push(idx);
                             }
 
-                            TINT_ASSERT(obj_ty == access->Result()->Type()->UnwrapPtr());
+                            TINT_IR_ASSERT(ir, obj_ty == access->Result()->Type()->UnwrapPtr());
                             return access->Object();
                         },
+                        [&](CoreBuiltinCall* call) {
+                            switch (call->Func()) {
+                                case BuiltinFn::kBufferView:
+                                case BuiltinFn::kBufferArrayView: {
+                                    BufferViewAccess access{.fn = call->Func(),
+                                                            .type = call->Result()->Type()};
+                                    chain.view_offset =
+                                        b.InsertConvertIfNeeded(ty.u32(), call->Args()[1]);
+                                    if (call->Func() == BuiltinFn::kBufferView) {
+                                        chain.view_length =
+                                            call->Args().size() > 2
+                                                ? b.InsertConvertIfNeeded(ty.u32(), call->Args()[2])
+                                                : nullptr;
+                                    } else {
+                                        chain.view_size = call->Args()[2];
+                                        chain.view_length =
+                                            call->Args().size() > 3
+                                                ? b.InsertConvertIfNeeded(ty.u32(), call->Args()[3])
+                                                : nullptr;
+                                    }
+                                    if (chain.view_length) {
+                                        access.has_length = true;
+                                    }
+                                    chain.shape.ops.Push(access);
+                                    return call->Args()[0];
+                                }
+                                default:
+                                    TINT_UNREACHABLE()
+                                        << "unhandle builtin call" << call->FriendlyName();
+                            }
+                        },
+                        [&](Load* load) { return load->From(); },  //
                         [&](Var* var) {
                             // A 'var' is a pointer root.
                             if (var->Block() == ir.root_block) {
@@ -503,8 +573,8 @@ struct State {
                                 chain.shape.root = RootModuleScopeVar{var};
                             } else {
                                 // Root pointer is a function-scope 'var'
-                                chain.shape.root =
-                                    RootPtrParameter{var->Result()->Type()->As<type::Pointer>()};
+                                chain.shape.root = RootPtrParameter{
+                                    var->Result()->Type()->As<core::type::Pointer>()};
                             }
                             chain.root_ptr = var->Result();
                             return nullptr;
@@ -514,7 +584,7 @@ struct State {
                 },
                 [&](FunctionParam* param) {
                     // Root pointer is a parameter of the caller
-                    chain.shape.root = RootPtrParameter{param->Type()->As<type::Pointer>()};
+                    chain.shape.root = RootPtrParameter{param->Type()->As<core::type::Pointer>()};
                     chain.root_ptr = param;
                     return nullptr;
                 },  //
@@ -533,84 +603,157 @@ struct State {
     /// pointer parameters from the access chain using the root pointer and access ops.
     /// @param variant the variant function to transform
     void BuildFnVariantParams(const FnVariant& variant) {
+        if (variant.signature.IsEmpty()) {
+            return;
+        }
+
         // Insert new instructions at the top of the function block...
         b.InsertBefore(variant.fn->Block()->Front(), [&] {
+            // Map of first parameter index to its created root pointer parameter.
+            Hashmap<size_t, FunctionParam*, 4> root_params_by_index;
+
             // The replacement parameters for the variant function
             Vector<ir::FunctionParam*, 8> new_params;
             const auto& old_params = variant.fn->Params();
             // For each parameter in the original function...
             for (size_t param_idx = 0; param_idx < old_params.Length(); param_idx++) {
                 auto* old_param = old_params[param_idx];
-                if (!NeedsTransforming(old_param)) {
+
+                // Grab the access shape of the pointer parameter from the signature.
+                auto shape = variant.signature.Get(param_idx);
+                if (!shape) {
                     // Parameter does not need transforming.
                     new_params.Push(old_param);
                     continue;
                 }
 
-                // Pointer parameter that needs transforming
-                // Grab the access shape of the pointer parameter from the signature
-                auto shape = variant.signature.Get(param_idx);
-                // The root pointer value
+                // The pointer value for the root of the chain.
                 Value* root_ptr = nullptr;
 
                 // Build the root pointer parameter, if required.
                 FunctionParam* root_ptr_param = nullptr;
                 if (auto* ptr_param = std::get_if<RootPtrParameter>(&shape->root)) {
-                    // Root pointer is passed as a parameter
-                    root_ptr_param = b.FunctionParam(ptr_param->type);
-                    new_params.Push(root_ptr_param);
-                    root_ptr = root_ptr_param;
+                    // Root pointer is passed as a parameter on its first occurrence, or reused if
+                    // it aliases an earlier parameter.
+                    if (ptr_param->param_index == param_idx) {
+                        root_ptr_param = b.FunctionParam(ptr_param->type);
+                        new_params.Push(root_ptr_param);
+                        root_params_by_index.Add(param_idx, root_ptr_param);
+                        root_ptr = root_ptr_param;
+                    } else {
+                        root_ptr = *root_params_by_index.Get(ptr_param->param_index);
+                    }
                 } else if (auto* global = std::get_if<RootModuleScopeVar>(&shape->root)) {
                     // Root pointer is a module-scope var
                     root_ptr = global->var->Result();
                 } else {
-                    TINT_ICE() << "unhandled AccessShape root variant";
+                    TINT_IR_ICE(ir) << "unhandled AccessShape root variant";
                 }
 
-                if (ParamNeedsTransforming(old_param)) {
-                    // Build the access indices parameter, if required.
-                    ir::FunctionParam* indices_param = nullptr;
-                    if (uint32_t n = shape->NumIndexAccesses(); n > 0) {
-                        // Indices are passed as an array of u32
-                        indices_param = b.FunctionParam(ty.array(ty.u32(), n));
-                        new_params.Push(indices_param);
-                    }
+                // Build the view args parameter, if required.
+                ir::FunctionParam* args_param = nullptr;
+                if (!shape->ops.IsEmpty() &&
+                    std::holds_alternative<BufferViewAccess>(shape->ops[0])) {
+                    auto* view = std::get_if<BufferViewAccess>(&shape->ops[0]);
+                    uint32_t n =
+                        (view->fn == BuiltinFn::kBufferView ? 1 : 2) + (view->has_length ? 1 : 0);
+                    args_param = b.FunctionParam(ty.array(ty.u32(), n));
+                    new_params.Push(args_param);
+                }
 
-                    // Generate names for the new parameter(s) based on the replaced parameter name.
-                    if (auto param_name = ir.NameOf(old_param); param_name.IsValid()) {
-                        // Propagate old parameter name to the new parameters
-                        if (root_ptr_param) {
-                            ir.SetName(root_ptr_param, param_name.Name() + "_root");
-                        }
-                        if (indices_param) {
-                            ir.SetName(indices_param, param_name.Name() + "_indices");
-                        }
+                // Build the access indices parameter, if required.
+                ir::FunctionParam* indices_param = nullptr;
+                if (uint32_t n = shape->NumIndexAccesses(); n > 0) {
+                    // Indices are passed as an array of u32
+                    indices_param = b.FunctionParam(ty.array(ty.u32(), n));
+                    new_params.Push(indices_param);
+                }
+
+                // Generate names for the new parameter(s) based on the replaced parameter name.
+                if (auto param_name = ir.NameOf(old_param); param_name.IsValid()) {
+                    // Propagate old parameter name to the new parameters
+                    if (root_ptr_param) {
+                        ir.SetName(root_ptr_param, param_name.Name() + "_root");
+                    }
+                    if (args_param) {
+                        ir.SetName(args_param, param_name.Name() + "_view_args");
+                    }
+                    if (indices_param) {
+                        ir.SetName(indices_param, param_name.Name() + "_indices");
+                    }
+                }
+
+                // Use the newly added parameters to recompute the equivalent of old_param.
+                auto* replacement = root_ptr;
+
+                // Emit the access chain if needed.
+                if (!shape->ops.IsEmpty()) {
+                    // Handle types are passed by value, turn them into a pointer type for the
+                    // access chain call.
+                    auto* access_type = old_param->Type();
+                    if (!access_type->Is<core::type::Pointer>()) {
+                        TINT_IR_ASSERT(ir, access_type->IsHandle());
+                        access_type = ty.ptr<handle>(access_type);
                     }
 
                     // Rebuild the pointer from the root pointer and accesses.
+                    bool has_view = false;
                     uint32_t index_index = 0;
                     auto chain = Transform(shape->ops, [&](const AccessOp& op) -> Value* {
+                        if (auto* v = std::get_if<BufferViewAccess>(&op)) {
+                            has_view = true;
+                            Value* offset = b.Access(ty.u32(), args_param, 0_u);
+                            Value* size = nullptr;
+                            Value* length = nullptr;
+                            if (v->fn == BuiltinFn::kBufferArrayView) {
+                                size = b.Access(ty.u32(), args_param, 1_u);
+                            }
+                            if (v->has_length) {
+                                length = b.Access(ty.u32(), args_param,
+                                                  (v->fn == BuiltinFn::kBufferView ? 1_u : 2_u));
+                            }
+                            auto* call =
+                                b.CallExplicit(v->type, v->fn,
+                                               Vector<TemplateParameter, 1>{v->type->UnwrapPtr()},
+                                               replacement)
+                                    ->AsInstruction<Call>();
+                            call->AppendArg(offset);
+                            if (size) {
+                                call->AppendArg(size);
+                            }
+                            if (length) {
+                                call->AppendArg(length);
+                            }
+                            root_ptr = call->Result();
+                            if (shape->ops.Length() == 1) {
+                                replacement = root_ptr;
+                            }
+                            return root_ptr;
+                        }
                         if (auto* m = std::get_if<MemberAccess>(&op)) {
                             return b.Constant(u32(m->member->Index()));
                         }
                         auto* access = b.Access(ty.u32(), indices_param, u32(index_index++));
-                        return access->Result();
+                        return access;
                     });
 
-                    auto* new_ptr = root_ptr;
-                    if (!chain.IsEmpty()) {
-                        new_ptr = b.Access(old_param->Type(), root_ptr, std::move(chain))->Result();
+                    if (has_view) {
+                        if (chain.Length() > 1) {
+                            replacement = b.Access(access_type, root_ptr,
+                                                   ToVector<8>(chain.AsSpan().subspan(1)));
+                        }
+                    } else {
+                        replacement = b.Access(access_type, root_ptr, std::move(chain));
                     }
-
-                    // Replace the now removed parameter value with the access instruction
-                    old_param->ReplaceAllUsesWith(new_ptr);
-                } else if (HandleNeedsTransforming(old_param)) {
-                    auto* load = b.Load(root_ptr);
-
-                    // Replace the now removed parameter value with the load instruction
-                    old_param->ReplaceAllUsesWith(load->Result());
                 }
 
+                // Replaced handles need the final load after the access chain.
+                if (!old_param->Type()->Is<core::type::Pointer>()) {
+                    replacement = b.Load(replacement)->Result();
+                }
+
+                // Replace the now removed parameter value with the access instruction.
+                old_param->ReplaceAllUsesWith(replacement);
                 old_param->Destroy();
             }
 
@@ -619,43 +762,53 @@ struct State {
         });
     }
 
-    /// Repopulates #ir.functions with the functions in #need_forking replaced with their generated
-    /// variants.
+    /// Repopulates #ir.functions with kept original functions and generated variants.
     /// @param input_fns the content of #ir.functions before transformation began.
     void EmitFunctions(VectorRef<Function*> input_fns) {
         ir.functions.Clear();
         for (auto& fn : input_fns) {
-            if (auto info = need_forking.Get(fn)) {
-                fn->Destroy();
-                for (auto variant : (*info)->ordered_variants) {
-                    ir.functions.Push(variant);
-                }
-            } else {
+            if (fn->Alive()) {
                 ir.functions.Push(fn);
+            }
+            if (auto info = fn_infos.Get(fn)) {
+                for (auto& variant : (*info)->ordered_variants) {
+                    ir.functions.Push(variant.fn);
+                }
             }
         }
     }
 
-    /// @return true if @p param is a parameter that requires transforming, based on the
-    /// transform options.
+    bool TransformHandle(const core::type::Type* param) const {
+        if (!param->IsHandle()) {
+            return false;
+        }
+        if (options.transform_handle == HandleTransformLevel::kFull) {
+            return true;
+        }
+        return options.transform_handle == HandleTransformLevel::kExternal &&
+               param->Is<core::type::ExternalTexture>();
+    }
+
+    /// @return true if @p param is a pointer in the 'function' address space.
+    /// @param param the function parameter
+    bool IsPtrFunction(FunctionParam* param) const {
+        if (auto* ptr = param->Type()->As<core::type::Pointer>()) {
+            return ptr->AddressSpace() == core::AddressSpace::kFunction;
+        }
+        return false;
+    }
+
+    /// @return true if @p param is a parameter that unconditionally requires transforming, based on
+    /// the transform options.
     /// @param param the function parameter
     bool NeedsTransforming(FunctionParam* param) const {
-        return HandleNeedsTransforming(param) || ParamNeedsTransforming(param);
-    }
+        auto* param_type = param->Type();
 
-    /// @return true if @p param is a handle parameter that requires transforming, based on the
-    /// transform options.
-    /// @param param the function parameter
-    bool HandleNeedsTransforming(FunctionParam* param) const {
-        return options.transform_handle && param->Type()->IsHandle();
-    }
-
-    /// @return true if @p param is a pointer parameter that requires transforming, based on the
-    /// address space and transform options.
-    /// @param param the function parameter
-    bool ParamNeedsTransforming(FunctionParam* param) const {
-        if (auto* ptr = param->Type()->As<type::Pointer>()) {
+        if (auto* ptr = param_type->As<core::type::Pointer>()) {
+            // DVA needs to be updated if handles start to be passed by pointer.
+            TINT_IR_ASSERT(ir, ptr->AddressSpace() != core::AddressSpace::kHandle);
             switch (ptr->AddressSpace()) {
+                case core::AddressSpace::kImmediate:
                 case core::AddressSpace::kStorage:
                 case core::AddressSpace::kUniform:
                 case core::AddressSpace::kWorkgroup:
@@ -668,7 +821,7 @@ struct State {
                     break;
             }
         }
-        return false;
+        return TransformHandle(param_type);
     }
 
     /// Walks the instructions that built @p value, deleting those that are no longer used.
@@ -690,11 +843,16 @@ struct State {
                     TINT_DEFER(let->Destroy());
                     return let->Value();
                 },
+                [&](CoreBuiltinCall* call) {
+                    TINT_DEFER(call->Destroy());
+                    return call->Args()[0];
+                },
                 [&](Load* load) {
-                    if (options.transform_handle) {
+                    if (TransformHandle(load->From()->Type()->UnwrapPtr())) {
                         TINT_DEFER(load->Destroy());
+                        return load->From();
                     }
-                    return nullptr;
+                    return load->From();
                 });
         }
     }
@@ -702,12 +860,8 @@ struct State {
 
 }  // namespace
 
-Result<SuccessType> DirectVariableAccess(Module& ir, const DirectVariableAccessOptions& options) {
-    auto result =
-        ValidateAndDumpIfNeeded(ir, "core.DirectVariableAccess", kDirectVariableAccessCapabilities);
-    if (result != Success) {
-        return result;
-    }
+Result<SuccessType> DirectVariableAccess(Module& ir, const DirectVariableAccessConfig& options) {
+    core::ir::AssertValid(ir, "before core.DirectVariableAccess");
 
     State{ir, options}.Process();
 

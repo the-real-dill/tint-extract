@@ -29,6 +29,7 @@
 #define SRC_TINT_LANG_CORE_NUMBER_H_
 
 #include <stdint.h>
+
 #include <cmath>
 #include <functional>
 #include <limits>
@@ -59,6 +60,10 @@ struct IsNumber<Number<T>> : std::true_type {};
 /// specializing for the f16 type.
 struct NumberKindF16 {};
 
+/// An empty structure used as a unique template type for Number when
+/// specializing for the bf16 type.
+struct NumberKindBF16 {};
+
 /// Helper for obtaining the underlying type for a Number.
 template <typename T>
 struct NumberUnwrapper {
@@ -85,10 +90,12 @@ constexpr bool IsNumber = tint::core::detail::IsNumber<T>::value;
 template <typename T>
 using UnwrapNumber = typename tint::core::detail::NumberUnwrapper<T>::type;
 
-/// Evaluates to true iff T or Number<T> is a floating-point type or is NumberKindF16.
+/// Evaluates to true iff T or Number<T> is a floating-point type, NumberKindF16, or NumberKindBF16.
 template <typename T>
-constexpr bool IsFloatingPoint = std::is_floating_point_v<UnwrapNumber<T>> ||
-                                 std::is_same_v<UnwrapNumber<T>, tint::core::detail::NumberKindF16>;
+constexpr bool IsFloatingPoint =
+    std::is_floating_point_v<UnwrapNumber<T>> ||
+    std::is_same_v<UnwrapNumber<T>, tint::core::detail::NumberKindF16> ||
+    std::is_same_v<UnwrapNumber<T>, tint::core::detail::NumberKindBF16>;
 
 /// Evaluates to true iff T or Number<T> is an integral type.
 template <typename T>
@@ -104,7 +111,8 @@ template <typename T>
 constexpr bool IsUnsignedIntegral =
     std::is_integral_v<UnwrapNumber<T>> && std::is_unsigned_v<UnwrapNumber<T>>;
 
-/// Evaluates to true iff T is an integer type, floating-point type or is NumberKindF16.
+/// Evaluates to true iff T is an integer type, floating-point type, NumberKindF16, or
+/// NumberKindBF16.
 template <typename T>
 constexpr bool IsNumeric = IsIntegral<T> || IsFloatingPoint<T>;
 
@@ -128,6 +136,12 @@ struct NumberBase {
     /// @returns value of type `Number<T>` that represents infinity for that type.
     static NumberT Inf() { return NumberT(std::numeric_limits<UnwrapNumber<NumberT>>::infinity()); }
 };
+
+// Largest integers representable in the source floating point format.
+// These values are chosen specifically to enable f32 clamping.
+// See https://github.com/gpuweb/gpuweb/issues/5043
+constexpr int32_t kMaxI32WhichIsAlsoF32 = 0x7FFFFF80;
+constexpr uint32_t kMaxU32WhichIsAlsoF32 = 0xFFFFFF00;
 
 /// Number wraps a integer or floating point number, enforcing explicit casting.
 template <typename T>
@@ -160,6 +174,7 @@ struct Number : NumberBase<Number<T>> {
     /// Constructor.
     /// @param v the value to initialize this Number to
     template <typename U>
+        requires(std::is_arithmetic_v<U> || std::is_enum_v<U>)
     explicit Number(U v) : value(static_cast<T>(v)) {}
 
     /// Constructor.
@@ -169,6 +184,7 @@ struct Number : NumberBase<Number<T>> {
 
     /// Conversion operator
     /// @returns the value as T
+    // NOLINTNEXTLINE(google-explicit-constructor)
     operator T() const { return value; }
 
     /// Negation operator
@@ -191,7 +207,8 @@ struct Number : NumberBase<Number<T>> {
 /// @param out the stream to write to
 /// @param num the Number
 /// @return the stream so calls can be chained
-template <typename STREAM, typename T, typename = traits::EnableIfIsOStream<STREAM>>
+template <typename STREAM, typename T>
+    requires(traits::IsOStream<STREAM>)
 auto& operator<<(STREAM& out, Number<T> num) {
     return out << num.value;
 }
@@ -227,6 +244,7 @@ struct Number<tint::core::detail::NumberKindF16>
     /// Constructor.
     /// @param v the value to initialize this Number to
     template <typename U>
+        requires(std::is_arithmetic_v<U>)
     explicit Number(U v) : value(Quantize(static_cast<type>(v))) {}
 
     /// Constructor.
@@ -236,6 +254,7 @@ struct Number<tint::core::detail::NumberKindF16>
 
     /// Conversion operator
     /// @returns the value as the internal representation type of F16
+    // NOLINTNEXTLINE(google-explicit-constructor)
     operator float() const { return value; }
 
     /// Negation operator
@@ -273,6 +292,82 @@ struct Number<tint::core::detail::NumberKindF16>
     type value = {};
 };
 
+/// The partial specification of Number for bf16 type, storing the bf16 value as float,
+/// and enforcing proper explicit casting.
+template <>
+struct Number<tint::core::detail::NumberKindBF16>
+    : NumberBase<Number<tint::core::detail::NumberKindBF16>> {
+    /// C++ does not have a native float16 type, so we use a 32-bit float instead.
+    using type = float;
+    using utype = uint32_t;
+
+    /// Number of bits in the number.
+    static constexpr size_t kNumBits = 16;
+
+    static constexpr uint32_t kMask = 0xffff0000;
+
+    /// Highest finite representable value of this type.
+    /// binary representation 0_11111110_1111111.
+    static constexpr type kHighestValue = 0x1.fep+127f;
+
+    /// Lowest finite representable value of this type.
+    /// binary representation 1_11111110_1111111.
+    static constexpr type kLowestValue = -0x1.fep+127f;
+
+    /// Smallest positive normal value of this type.
+    /// binary representation 0_00000001_0000000.
+    static constexpr type kSmallestValue = 0x1p-126f;
+
+    /// Smallest positive subnormal value of this type.
+    /// binary representation 0_00000000_0000001
+    static constexpr type kSmallestSubnormalValue = 0x1p-133f;
+
+    /// Constructor. The value is zero-initialized.
+    Number() = default;
+
+    /// Constructor.
+    /// @param v the value to initialize this Number to
+    template <typename U>
+        requires(std::is_arithmetic_v<U>)
+    explicit Number(U v) : value(Quantize(static_cast<type>(v))) {}
+
+    /// Constructor.
+    /// @param v the value to initialize this Number to
+    template <typename U>
+    explicit Number(Number<U> v) : value(Quantize(static_cast<type>(v.value))) {}
+
+    /// Conversion operator
+    /// @returns the value as the internal representation type of BF16
+    // NOLINTNEXTLINE(google-explicit-constructor)
+    operator float() const { return value; }
+
+    /// Negation operator
+    /// @returns the negative value of the number
+    Number operator-() const { return Number<tint::core::detail::NumberKindBF16>(-value); }
+
+    /// Assignment operator with parameter as native floating point type
+    /// @param v the new value
+    /// @returns this Number so calls can be chained
+    Number& operator=(type v) {
+        value = v;
+        return *this;
+    }
+
+    /// Get the bfloat16 bit pattern in type uint16_t of this value.
+    /// @returns the bfloat16 bit pattern, in type uint16_t, of the stored quantized bf16 value.
+    uint16_t BitsRepresentation() const;
+
+    /// Creates an bf16 value from the uint16_t bit representation.
+    /// @param bits the bits to convert from
+    /// @returns the binary16 value based off the provided bit pattern.
+    static Number<tint::core::detail::NumberKindBF16> FromBits(uint16_t bits);
+
+    static type Quantize(type value);
+
+    /// The number value, stored as float
+    type value = {};
+};
+
 /// `AInt` is a type alias to `Number<int64_t>`.
 using AInt = Number<int64_t>;
 /// `AFloat` is a type alias to `Number<double>`.
@@ -284,6 +379,8 @@ using i8 = Number<int8_t>;
 using i32 = Number<int32_t>;
 /// `u8` is a type alias to `Number<uint8_t>`.
 using u8 = Number<uint8_t>;
+/// `u16` is a type alias to `Number<uint16_t>`.
+using u16 = Number<uint16_t>;
 /// `u32` is a type alias to `Number<uint32_t>`.
 using u32 = Number<uint32_t>;
 /// `u64` is a type alias to `Number<uint64_t>`.
@@ -293,6 +390,9 @@ using f32 = Number<float>;
 /// `f16` is a type alias to `Number<detail::NumberKindF16>`, which should be IEEE 754 binary16.
 /// However since C++ don't have native binary16 type, the value is stored as float.
 using f16 = Number<tint::core::detail::NumberKindF16>;
+/// `bf16` is a type alias to `Number<detail::NumberKindBF16>`, which should be bfloat16.
+/// However since C++ don't have native bfloat16 type, the value is stored as float.
+using bf16 = Number<tint::core::detail::NumberKindBF16>;
 
 /// The algorithms in this module require support for infinity and quiet NaNs on
 /// floating point types.
@@ -301,15 +401,13 @@ static_assert(std::numeric_limits<float>::has_quiet_NaN);
 static_assert(std::numeric_limits<double>::has_infinity);
 static_assert(std::numeric_limits<double>::has_quiet_NaN);
 
-template <typename T, tint::traits::EnableIf<IsFloatingPoint<T>>* = nullptr>
-inline const auto kPi = T(UnwrapNumber<T>(3.14159265358979323846));
-
 /// True iff T is an abstract number type
 template <typename T>
 constexpr bool IsAbstract = std::is_same_v<T, AInt> || std::is_same_v<T, AFloat>;
 
 /// @returns the friendly name of Number type T
-template <typename T, tint::traits::EnableIf<IsNumber<T>>* = nullptr>
+template <typename T>
+    requires(IsNumber<T>)
 const char* FriendlyName() {
     if constexpr (std::is_same_v<T, AInt>) {
         return "abstract-int";
@@ -317,19 +415,24 @@ const char* FriendlyName() {
         return "abstract-float";
     } else if constexpr (std::is_same_v<T, i32>) {
         return "i32";
+    } else if constexpr (std::is_same_v<T, u16>) {
+        return "u16";
     } else if constexpr (std::is_same_v<T, u32>) {
         return "u32";
     } else if constexpr (std::is_same_v<T, f32>) {
         return "f32";
     } else if constexpr (std::is_same_v<T, f16>) {
         return "f16";
+    } else if constexpr (std::is_same_v<T, bf16>) {
+        return "bf16";
     } else {
         static_assert(!sizeof(T), "Unhandled type");
     }
 }
 
 /// @returns the friendly name of T when T is bool
-template <typename T, tint::traits::EnableIf<std::is_same_v<T, bool>>* = nullptr>
+template <typename T>
+    requires(std::is_same_v<T, bool>)
 const char* FriendlyName() {
     return "bool";
 }
@@ -344,7 +447,8 @@ enum class ConversionFailure {
 /// @param out the stream to write to
 /// @param failure the ConversionFailure
 /// @return the stream so calls can be chained
-template <typename STREAM, typename = traits::EnableIfIsOStream<STREAM>>
+template <typename STREAM>
+    requires(traits::IsOStream<STREAM>)
 auto& operator<<(STREAM& out, ConversionFailure failure) {
     switch (failure) {
         case ConversionFailure::kExceedsPositiveLimit:
@@ -363,7 +467,7 @@ tint::Result<TO, ConversionFailure> CheckedConvert(Number<FROM> num) {
     // Use the highest-precision integer or floating-point type to perform the comparisons.
     using T = std::conditional_t<IsFloatingPoint<UnwrapNumber<TO>> || IsFloatingPoint<FROM>,
                                  AFloat::type, AInt::type>;
-    const auto value = static_cast<T>(num.value);
+    const auto value = static_cast<T>(num.value);  // NOLINT(bugprone-signed-char-misuse)
     // Float to integral conversions clamp to the target range.
     // https://gpuweb.github.io/gpuweb/wgsl/#scalar-floating-point-to-integral-conversion
     constexpr auto float_to_integral = IsFloatingPoint<FROM> && IsIntegral<UnwrapNumber<TO>>;
@@ -376,6 +480,21 @@ tint::Result<TO, ConversionFailure> CheckedConvert(Number<FROM> num) {
             if constexpr (IsSignedIntegral<FROM>) {
                 return ConversionFailure::kExceedsNegativeLimit;
             }
+        }
+    } else if constexpr (std::is_same_v<FROM, float> &&
+                         (std::is_same_v<TO, i32> || std::is_same_v<TO, u32>)) {
+        // The WGSL spec dictates that the conversion of f32 to u32/i32 saturates to integer
+        // values representable in float. This highly particular for f32 converting to u32/i32 for
+        // only the highest integer value.
+        const T kHighestIntWhichIsAlsoFloat = IsSignedIntegral<TO>
+                                                  ? static_cast<T>(kMaxI32WhichIsAlsoF32)
+                                                  : static_cast<T>(kMaxU32WhichIsAlsoF32);
+        if (value > kHighestIntWhichIsAlsoFloat) {
+            return TO(kHighestIntWhichIsAlsoFloat);
+        }
+
+        if (value < static_cast<T>(TO::kLowestValue)) {
+            return TO(TO::kLowestValue);
         }
     } else {
         if (value > static_cast<T>(TO::kHighestValue)) {
@@ -405,8 +524,8 @@ bool operator==(Number<A> a, Number<B> b) {
     // Use the highest-precision integer or floating-point type to perform the comparisons.
     using T =
         std::conditional_t<IsFloatingPoint<A> || IsFloatingPoint<B>, AFloat::type, AInt::type>;
-    auto va = static_cast<T>(a.value);
-    auto vb = static_cast<T>(b.value);
+    auto va = static_cast<T>(a.value);  // NOLINT(bugprone-signed-char-misuse)
+    auto vb = static_cast<T>(b.value);  // NOLINT(bugprone-signed-char-misuse)
     return std::equal_to<T>()(va, vb);
 }
 
@@ -424,7 +543,8 @@ bool operator!=(Number<A> a, Number<B> b) {
 /// @param b the RHS number
 /// @returns true if the numbers `a` and `b` are exactly equal.
 template <typename A, typename B>
-std::enable_if_t<IsNumeric<B>, bool> operator==(Number<A> a, B b) {
+    requires(IsNumeric<B>)
+bool operator==(Number<A> a, B b) {
     return a == Number<B>(b);
 }
 
@@ -433,7 +553,8 @@ std::enable_if_t<IsNumeric<B>, bool> operator==(Number<A> a, B b) {
 /// @param b the RHS number
 /// @returns true if the numbers `a` and `b` are exactly unequal.
 template <typename A, typename B>
-std::enable_if_t<IsNumeric<B>, bool> operator!=(Number<A> a, B b) {
+    requires(IsNumeric<B>)
+bool operator!=(Number<A> a, B b) {
     return !(a == b);
 }
 
@@ -442,7 +563,8 @@ std::enable_if_t<IsNumeric<B>, bool> operator!=(Number<A> a, B b) {
 /// @param b the RHS number
 /// @returns true if the numbers `a` and `b` are exactly equal.
 template <typename A, typename B>
-std::enable_if_t<IsNumeric<A>, bool> operator==(A a, Number<B> b) {
+    requires(IsNumeric<A>)
+bool operator==(A a, Number<B> b) {
     return Number<A>(a) == b;
 }
 
@@ -451,7 +573,8 @@ std::enable_if_t<IsNumeric<A>, bool> operator==(A a, Number<B> b) {
 /// @param b the RHS number
 /// @returns true if the numbers `a` and `b` are exactly unequal.
 template <typename A, typename B>
-std::enable_if_t<IsNumeric<A>, bool> operator!=(A a, Number<B> b) {
+    requires(IsNumeric<A>)
+bool operator!=(A a, Number<B> b) {
     return !(a == b);
 }
 
@@ -494,8 +617,8 @@ inline std::optional<AInt> CheckedAdd(AInt a, AInt b) {
 /// @param a the LHS number
 /// @param b the RHS number
 /// @returns a + b, or an empty optional if the resulting value overflowed the float value
-template <typename FloatingPointT,
-          typename = tint::traits::EnableIf<IsFloatingPoint<FloatingPointT>>>
+template <typename FloatingPointT>
+    requires(IsFloatingPoint<FloatingPointT>)
 inline std::optional<FloatingPointT> CheckedAdd(FloatingPointT a, FloatingPointT b) {
     auto result = FloatingPointT{a.value + b.value};
     if (!std::isfinite(result.value)) {
@@ -531,8 +654,8 @@ inline std::optional<AInt> CheckedSub(AInt a, AInt b) {
 /// @param a the LHS number
 /// @param b the RHS number
 /// @returns a + b, or an empty optional if the resulting value overflowed the float value
-template <typename FloatingPointT,
-          typename = tint::traits::EnableIf<IsFloatingPoint<FloatingPointT>>>
+template <typename FloatingPointT>
+    requires(IsFloatingPoint<FloatingPointT>)
 inline std::optional<FloatingPointT> CheckedSub(FloatingPointT a, FloatingPointT b) {
     auto result = FloatingPointT{a.value - b.value};
     if (!std::isfinite(result.value)) {
@@ -580,8 +703,8 @@ inline std::optional<AInt> CheckedMul(AInt a, AInt b) {
 /// @param a the LHS number
 /// @param b the RHS number
 /// @returns a * b, or an empty optional if the resulting value overflowed the float value
-template <typename FloatingPointT,
-          typename = tint::traits::EnableIf<IsFloatingPoint<FloatingPointT>>>
+template <typename FloatingPointT>
+    requires(IsFloatingPoint<FloatingPointT>)
 inline std::optional<FloatingPointT> CheckedMul(FloatingPointT a, FloatingPointT b) {
     auto result = FloatingPointT{a.value * b.value};
     if (!std::isfinite(result.value)) {
@@ -608,8 +731,8 @@ inline std::optional<AInt> CheckedDiv(AInt a, AInt b) {
 /// @param a the LHS number
 /// @param b the RHS number
 /// @returns a / b, or an empty optional if the resulting value overflowed the float value
-template <typename FloatingPointT,
-          typename = tint::traits::EnableIf<IsFloatingPoint<FloatingPointT>>>
+template <typename FloatingPointT>
+    requires(IsFloatingPoint<FloatingPointT>)
 inline std::optional<FloatingPointT> CheckedDiv(FloatingPointT a, FloatingPointT b) {
     if (b == FloatingPointT{0.0}) {
         return {};
@@ -655,8 +778,8 @@ inline std::optional<AInt> CheckedMod(AInt a, AInt b) {
 /// @param b the RHS number
 /// @returns the remainder of a / b, or an empty optional if the resulting value overflowed the
 /// float value
-template <typename FloatingPointT,
-          typename = tint::traits::EnableIf<IsFloatingPoint<FloatingPointT>>>
+template <typename FloatingPointT>
+    requires(IsFloatingPoint<FloatingPointT>)
 inline std::optional<FloatingPointT> CheckedMod(FloatingPointT a, FloatingPointT b) {
     if (b == FloatingPointT{0.0}) {
         return {};
@@ -683,8 +806,8 @@ inline std::optional<AInt> CheckedMadd(AInt a, AInt b, AInt c) {
 /// @param exp the exponent
 /// @returns the value of `base` raised to the power `exp`, or an empty optional if the operation
 /// cannot be performed.
-template <typename FloatingPointT,
-          typename = tint::traits::EnableIf<IsFloatingPoint<FloatingPointT>>>
+template <typename FloatingPointT>
+    requires(IsFloatingPoint<FloatingPointT>)
 inline std::optional<FloatingPointT> CheckedPow(FloatingPointT base, FloatingPointT exp) {
     static_assert(IsNumber<FloatingPointT>);
     if ((base < 0) || (base == 0 && exp <= 0)) {

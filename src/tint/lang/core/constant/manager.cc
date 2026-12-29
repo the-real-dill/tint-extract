@@ -31,9 +31,11 @@
 #include "src/tint/lang/core/constant/invalid.h"
 #include "src/tint/lang/core/constant/scalar.h"
 #include "src/tint/lang/core/constant/splat.h"
+#include "src/tint/lang/core/constant/string.h"
 #include "src/tint/lang/core/type/abstract_float.h"
 #include "src/tint/lang/core/type/abstract_int.h"
 #include "src/tint/lang/core/type/array.h"
+#include "src/tint/lang/core/type/bf16.h"
 #include "src/tint/lang/core/type/bool.h"
 #include "src/tint/lang/core/type/f16.h"
 #include "src/tint/lang/core/type/f32.h"
@@ -41,6 +43,7 @@
 #include "src/tint/lang/core/type/i8.h"
 #include "src/tint/lang/core/type/manager.h"
 #include "src/tint/lang/core/type/matrix.h"
+#include "src/tint/lang/core/type/u16.h"
 #include "src/tint/lang/core/type/u32.h"
 #include "src/tint/lang/core/type/u64.h"
 #include "src/tint/lang/core/type/u8.h"
@@ -114,12 +117,20 @@ const Scalar<u8>* Manager::Get(u8 value) {
     return Get<Scalar<u8>>(types.u8(), value);
 }
 
+const Scalar<u16>* Manager::Get(u16 value) {
+    return Get<Scalar<u16>>(types.u16(), value);
+}
+
 const Scalar<f32>* Manager::Get(f32 value) {
     return Get<Scalar<f32>>(types.f32(), value);
 }
 
 const Scalar<f16>* Manager::Get(f16 value) {
     return Get<Scalar<f16>>(types.f16(), value);
+}
+
+const Scalar<bf16>* Manager::Get(bf16 value) {
+    return Get<Scalar<bf16>>(types.bf16(), value);
 }
 
 const Scalar<bool>* Manager::Get(bool value) {
@@ -132,6 +143,10 @@ const Scalar<AFloat>* Manager::Get(AFloat value) {
 
 const Scalar<AInt>* Manager::Get(AInt value) {
     return Get<Scalar<AInt>>(types.AInt(), value);
+}
+
+const constant::String* Manager::Get(std::string_view value) {
+    return Get<String>(types.String(), value);
 }
 
 const Value* Manager::Zero(const core::type::Type* type) {
@@ -175,11 +190,16 @@ const Value* Manager::Zero(const core::type::Type* type) {
         [&](const core::type::AbstractFloat*) { return Get(AFloat(0)); },  //
         [&](const core::type::I32*) { return Get(i32(0)); },               //
         [&](const core::type::U32*) { return Get(u32(0)); },               //
+        [&](const core::type::I8*) { return Get(i8(0)); },                 //
+        [&](const core::type::U8*) { return Get(u8(0)); },                 //
+        [&](const core::type::U16*) { return Get(u16(0)); },               //
         [&](const core::type::U64*) { return Get(u64(0)); },               //
         [&](const core::type::F32*) { return Get(f32(0)); },               //
         [&](const core::type::F16*) { return Get(f16(0)); },               //
+        [&](const core::type::BF16*) { return Get(bf16(0)); },             //
         [&](const core::type::Bool*) { return Get(false); },               //
         [&](const core::type::Invalid*) { return Invalid(); },             //
+        [&](const core::type::SubgroupMatrix*) { return nullptr; },        //
         TINT_ICE_ON_NO_MATCH);
 }
 

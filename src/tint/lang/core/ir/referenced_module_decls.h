@@ -28,13 +28,13 @@
 #ifndef SRC_TINT_LANG_CORE_IR_REFERENCED_MODULE_DECLS_H_
 #define SRC_TINT_LANG_CORE_IR_REFERENCED_MODULE_DECLS_H_
 
+#include "src/tint/lang/core/ir/array_count.h"
 #include "src/tint/lang/core/ir/constexpr_if.h"
 #include "src/tint/lang/core/ir/control_instruction.h"
 #include "src/tint/lang/core/ir/instruction.h"
 #include "src/tint/lang/core/ir/let.h"
 #include "src/tint/lang/core/ir/module.h"
 #include "src/tint/lang/core/ir/override.h"
-#include "src/tint/lang/core/ir/type/array_count.h"
 #include "src/tint/lang/core/ir/user_call.h"
 #include "src/tint/lang/core/ir/var.h"
 #include "src/tint/lang/core/type/array.h"
@@ -117,10 +117,16 @@ class ReferencedModuleDecls {
                 continue;
             }
             auto* ary = ptr->UnwrapPtr()->template As<core::type::Array>();
-            if (!ary) {
+            auto* buf = ptr->UnwrapPtr()->template As<core::type::Buffer>();
+            if (!ary && !buf) {
                 continue;
             }
-            auto* cnt = ary->Count()->template As<core::ir::type::ValueArrayCount>();
+            const core::ir::type::ValueArrayCount* cnt = nullptr;
+            if (ary) {
+                cnt = ary->Count()->template As<core::ir::type::ValueArrayCount>();
+            } else if (buf) {
+                cnt = buf->Count()->template As<core::ir::type::ValueArrayCount>();
+            }
             if (!cnt || cnt->value->template Is<core::ir::Constant>()) {
                 continue;
             }
@@ -141,32 +147,15 @@ class ReferencedModuleDecls {
     /// @param func the function
     /// @returns the set of transitively reference module-scope declarations
     DeclSet& TransitiveReferences(FunctionT* func) {
-        return transitive_references_.GetOrAdd(func, [&] {
-            DeclSet decls;
-            GetTransitiveReferences(func ? func->Block() : nullptr, decls);
-
-            // For a compute entry point, we need to check if any of the workgroup sizes are built
-            // on overrides.
-            if (func && func->Stage() == core::ir::Function::PipelineStage::kCompute) {
-                TINT_ASSERT(func->WorkgroupSize().has_value());
-
-                const auto workgroup_size = func->WorkgroupSize();
-                for (auto wg_size : *workgroup_size) {
-                    if (wg_size->template Is<core::ir::Constant>()) {
-                        continue;
-                    }
-
-                    // Workgroup size is based on instructions, walk up the chain adding those
-                    // instructions to the `decls` list.
-                    auto* inst = wg_size->template As<core::ir::InstructionResult>();
-                    TINT_ASSERT(inst);
-
-                    AddToBlock(decls, inst->Instruction());
-                }
-            }
-            return decls;
-        });
+        return transitive_references_.GetOrAdd(func, [&] { return CalculateReferences(func); });
     }
+
+  private:
+    /// A map from blocks to their directly referenced declarations.
+    Hashmap<BlockT*, DeclSet, 64> block_to_direct_decls_{};
+
+    /// A map from functions to their transitively referenced declarations.
+    Hashmap<FunctionT*, DeclSet, 8> transitive_references_;
 
     void AddToBlock(DeclSet& decls, core::ir::Instruction* inst) {
         Vector<DeclT*, 32> worklist;
@@ -205,12 +194,44 @@ class ReferencedModuleDecls {
         }
     }
 
-  private:
-    /// A map from blocks to their directly referenced declarations.
-    Hashmap<BlockT*, DeclSet, 64> block_to_direct_decls_{};
+    DeclSet CalculateReferences(FunctionT* func) {
+        DeclSet decls;
+        if (!func) {
+            return decls;
+        }
 
-    /// A map from functions to their transitively referenced declarations.
-    Hashmap<FunctionT*, DeclSet, 8> transitive_references_;
+        GetTransitiveReferences(func->Block(), decls);
+
+        if (func->Stage() != core::ir::Function::PipelineStage::kCompute) {
+            return decls;
+        }
+
+        // For a compute entry point, we need to check if subgroup size or any of the workgroup
+        // sizes are built on overrides.
+        TINT_ASSERT(func->WorkgroupSize().has_value());
+
+        const auto workgroup_size = func->WorkgroupSize();
+        for (auto wg_size : *workgroup_size) {
+            if (wg_size->template Is<core::ir::Constant>()) {
+                continue;
+            }
+
+            // Workgroup size is based on instructions, walk up the chain adding those
+            // instructions to the `decls` list.
+            auto* inst = wg_size->template As<core::ir::InstructionResult>();
+            TINT_ASSERT(inst);
+
+            AddToBlock(decls, inst->Instruction());
+        }
+
+        const auto subgroup_size = func->SubgroupSize();
+        if (subgroup_size.has_value() && !((*subgroup_size)->template Is<core::ir::Constant>())) {
+            auto* inst = (*subgroup_size)->template As<core::ir::InstructionResult>();
+            TINT_ASSERT(inst);
+            AddToBlock(decls, inst->Instruction());
+        }
+        return decls;
+    }
 
     /// Get the set of transitively referenced module-scope declarations for a block.
     /// @param block the block

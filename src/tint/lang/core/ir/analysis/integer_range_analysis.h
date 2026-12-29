@@ -28,15 +28,23 @@
 #ifndef SRC_TINT_LANG_CORE_IR_ANALYSIS_INTEGER_RANGE_ANALYSIS_H_
 #define SRC_TINT_LANG_CORE_IR_ANALYSIS_INTEGER_RANGE_ANALYSIS_H_
 
+#include <cstdint>
 #include <memory>
 #include <variant>
-#include <stdint.h>
 
 namespace tint::core::ir {
+class Access;
 class Binary;
+class Constant;
+class Convert;
+class CoreBuiltinCall;
 class Function;
 class FunctionParam;
+class Let;
+class Load;
 class Loop;
+class Module;
+class Value;
 class Var;
 }  // namespace tint::core::ir
 
@@ -49,6 +57,8 @@ struct IntegerRangeInfo {
     IntegerRangeInfo() = default;
     IntegerRangeInfo(int64_t min_bound, int64_t max_bound);
     IntegerRangeInfo(uint64_t min_bound, uint64_t max_bound);
+
+    bool IsValid() const;
 
     struct SignedIntegerRange {
         int64_t min_bound;
@@ -67,28 +77,79 @@ struct IntegerRangeAnalysisImpl;
 class IntegerRangeAnalysis {
   public:
     /// Constructor
-    /// @param func the function to cache analyses for
-    explicit IntegerRangeAnalysis(Function* func);
+    /// @module ir_module the ir module to cache analyses for
+    explicit IntegerRangeAnalysis(Module* ir_module);
+
     ~IntegerRangeAnalysis();
 
     /// Returns the integer range info of a given parameter with given index, if it is an integer
     /// or an integer vector parameter. The index must not be over the maximum size of the vector
     /// and must be 0 if the parameter is an integer.
-    /// Otherwise is not analyzable and returns nullptr. If it is the first time to query the info,
-    /// the result will also be stored into a cache for future queries.
+    /// Otherwise is not analyzable and returns an invalid `IntegerRangeInfo` object. If it is the
+    /// first time to query the info, the result will also be stored into a cache for future
+    /// queries.
     /// @param param the variable to get information about
     /// @param index the vector component index when the parameter is a vector type. if the
     /// parameter is a scalar, then `index` must be zero.
     /// @returns the integer range info
-    const IntegerRangeInfo* GetInfo(const FunctionParam* param, uint32_t index = 0);
+    IntegerRangeInfo GetInfo(const FunctionParam* param, uint32_t index = 0);
+
+    /// Returns the integer range info of a given variable if it is an integer variable and it has a
+    /// meaningful range. Returns an invalid `IntegerRangeInfo` object otherwise.
+    /// @param var the variable to get information about
+    /// @returns the integer range info
+    IntegerRangeInfo GetInfo(const Var* var);
+
+    /// Returns the integer range info of a given `Load` variable if it is an integer variable and
+    /// it has a meaningful range. Returns an invalid `IntegerRangeInfo` object otherwise.
+    IntegerRangeInfo GetInfo(const Load* load_var);
+
+    /// Returns the integer range info of a given `Access` variable if it is an integer variable and
+    /// it has a meaningful range. Returns an invalid `IntegerRangeInfo` object otherwise.
+    IntegerRangeInfo GetInfo(const Access* access);
+
+    /// Returns the integer range info of a given `Let` variable if it is an integer variable and it
+    /// has a meaningful range. Returns an invalid `IntegerRangeInfo` object otherwise.
+    IntegerRangeInfo GetInfo(const Let* let);
+
+    /// Returns the integer range info of a given `Constant` if it is an integer.
+    /// Returns an invalid `IntegerRangeInfo` object otherwise.
+    IntegerRangeInfo GetInfo(const Constant* constant);
+
+    /// Returns the integer range info of a given `Value` variable if it is an integer variable and
+    /// it has a meaningful range. Returns an invalid `IntegerRangeInfo` object otherwise.
+    IntegerRangeInfo GetInfo(const Value* value);
+
+    /// Returns the integer range info of a given `Binary` variable if it is an integer variable and
+    /// it has a meaningful range. Returns an invalid `IntegerRangeInfo` object otherwise.
+    IntegerRangeInfo GetInfo(const Binary* binary);
+
+    /// Returns the integer range info of a given `Convert` variable if it is an integer variable
+    /// and it has a meaningful range. Returns an invalid `IntegerRangeInfo` object otherwise.
+    IntegerRangeInfo GetInfo(const Convert* convert);
+
+    /// Returns the integer range info of a given `CoreBuiltinCall` variable if it is an integer
+    /// variable and it has a meaningful range. Returns an invalid `IntegerRangeInfo` object
+    /// otherwise.
+    IntegerRangeInfo GetInfo(const CoreBuiltinCall* call);
 
     /// Note: This function is only for tests.
     /// Returns the pointer of the loop control variable in the given loop when its initializer
     /// meets the below requirements.
-    /// - There are only two instructions in the loop initializer block.
-    /// - The first instruction is to initialize the loop control variable
-    ///   with a constant integer (signed or unsigned) value.
-    /// - The second instruction is `next_iteration`.
+    /// - The loop initializer block ends with at least two instructions.
+    /// - The second to last instruction initializes the loop control variable with an integer value
+    ///   that has a valid range.
+    /// - The last instruction is `next_iteration`.
+    /// - The instructions in front of them are not inspected as they are only used to compute the
+    ///   initializer of the loop control variable.
+    /// @param loop the Loop variable to investigate
+    /// @returns the pointer of the loop control variable when its loop initializer meets the
+    /// requirements, return nullptr otherwise.
+    const Var* GetLoopControlVariableFromInitializerForTest(const Loop* loop);
+
+    /// Note: This function is only for tests.
+    /// Same as `GetLoopControlVariableFromInitializerForTest()`, but also requires the loop control
+    /// variable to be initialized with a constant integer value.
     /// @param loop the Loop variable to investigate
     /// @returns the pointer of the loop control variable when its loop initializer meets the
     /// requirements, return nullptr otherwise.
@@ -99,7 +160,8 @@ class IntegerRangeAnalysis {
     /// continuing block of the given loop if the loop meets the below requirements.
     /// - There are only 4 instructions in the loop initializer block.
     /// - The first instruction is to load the loop control variable into a temporary variable.
-    /// - The second instruction is to add one or minus one to the temporary variable.
+    /// - The second instruction is to add a constant positive integer to the temporary variable,
+    ///   or to minus one from the temporary variable.
     /// - The third instruction is to store the value of the temporary variable into the loop
     ///   control variable.
     /// - The fourth instruction is `next_iteration`.

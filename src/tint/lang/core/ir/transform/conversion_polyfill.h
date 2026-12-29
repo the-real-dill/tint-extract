@@ -28,7 +28,7 @@
 #ifndef SRC_TINT_LANG_CORE_IR_TRANSFORM_CONVERSION_POLYFILL_H_
 #define SRC_TINT_LANG_CORE_IR_TRANSFORM_CONVERSION_POLYFILL_H_
 
-#include "src/tint/utils/reflection.h"
+#include "src/tint/utils/reflection/reflection.h"
 #include "src/tint/utils/result.h"
 
 // Forward declarations.
@@ -43,8 +43,11 @@ struct ConversionPolyfillConfig {
     /// Should converting floating point values to integers be polyfilled?
     bool ftoi = false;
 
+    /// Should converting 32-bit integers to f16 be polyfilled by clamping to f16 range?
+    bool itof16 = false;
+
     /// Reflection for this class
-    TINT_REFLECT(ConversionPolyfillConfig, ftoi);
+    TINT_REFLECT(ConversionPolyfillConfig, ftoi, itof16);
 };
 
 /// ConversionPolyfill is a transform that modifies convert instructions to prepare them for raising
